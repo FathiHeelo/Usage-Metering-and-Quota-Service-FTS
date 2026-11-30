@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { db } from "../../db/index.js";
 import { accounts, apiKeys, plans } from "../../db/schema.js";
+import { lockAccount } from "../../db/transaction.js";
 import type {
   ChangeAccountPlanInput,
   CreateAccountInput,
@@ -92,12 +93,7 @@ export async function changeAccountPlan(
 ) {
   return db.transaction(async (tx) => {
     // The account row is the first lock for every quota-affecting mutation.
-    const [account] = await tx
-      .select({ id: accounts.id, name: accounts.name })
-      .from(accounts)
-      .where(eq(accounts.id, accountId))
-      .for("update")
-      .limit(1);
+    const account = await lockAccount(tx, accountId);
 
     if (!account) {
       throw new Error("Authenticated account was not found");

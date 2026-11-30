@@ -1,6 +1,8 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { db } from "../../db/index.js";
-import { accounts, plans, users } from "../../db/schema.js";
+import { isUniqueViolation } from "../../db/errors.js";
+import { plans, users } from "../../db/schema.js";
+import { lockAccount } from "../../db/transaction.js";
 import type {
   ChangeUserPlanInput,
   CreateUserInput,
@@ -44,26 +46,7 @@ export class InvalidUserPlanScopeError extends Error {
 }
 
 function isDuplicateUserError(error: unknown): boolean {
-  let currentError: unknown = error;
-
-  while (typeof currentError === "object" && currentError !== null) {
-    const databaseError = currentError as {
-      cause?: unknown;
-      code?: unknown;
-      constraint?: unknown;
-    };
-
-    if (
-      databaseError.code === "23505" &&
-      databaseError.constraint === DUPLICATE_USER_CONSTRAINT
-    ) {
-      return true;
-    }
-
-    currentError = databaseError.cause;
-  }
-
-  return false;
+  return isUniqueViolation(error, DUPLICATE_USER_CONSTRAINT);
 }
 
 export async function createUser(accountId: string, input: CreateUserInput) {
@@ -118,12 +101,7 @@ export async function changeUserPlan(
 ) {
   return db.transaction(async (tx) => {
     // Quota mutations serialize on the account before locking a user.
-    const [account] = await tx
-      .select({ id: accounts.id })
-      .from(accounts)
-      .where(eq(accounts.id, accountId))
-      .for("update")
-      .limit(1);
+    const account = await lockAccount(tx, accountId);
 
     if (!account) {
       throw new Error("Authenticated account was not found");

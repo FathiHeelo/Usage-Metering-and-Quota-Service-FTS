@@ -13,6 +13,12 @@ import {
   userMonthlyUsage,
   users,
 } from "../src/db/schema.js";
+import type { UsageDecision } from "./helpers/types.js";
+import {
+  countLockWaiters,
+  holdAccountLock,
+  waitForLockWaiters,
+} from "./helpers/concurrency.js";
 
 interface CreatedAccount {
   account: { id: string; plan: { id: string } };
@@ -29,18 +35,6 @@ interface CreatedPlan {
     name: string;
     monthlyAllowance: string;
     maxUnitsPerRequest: string;
-  };
-}
-
-interface UsageDecision {
-  accepted: boolean;
-  requestId: string;
-  units: string;
-  account: { used: string; remaining: string };
-  user: { used: string; remaining: string };
-  rejection?: {
-    scope: "ACCOUNT" | "USER";
-    rule: "MONTHLY_ALLOWANCE" | "MAX_UNITS_PER_REQUEST";
   };
 }
 
@@ -264,54 +258,6 @@ async function readSnapshot(accountId: string, requestId: string) {
   return exactSnapshot;
 }
 
-async function lockAccount(accountId: string) {
-  const client = await pool.connect();
-  let open = true;
-
-  await client.query("BEGIN");
-  await client.query("SELECT id FROM accounts WHERE id = $1 FOR UPDATE", [
-    accountId,
-  ]);
-
-  return {
-    async release(): Promise<void> {
-      if (!open) return;
-      await client.query("COMMIT");
-      open = false;
-      client.release();
-    },
-    async cleanup(): Promise<void> {
-      if (!open) return;
-      await client.query("ROLLBACK");
-      open = false;
-      client.release();
-    },
-  };
-}
-
-async function countLockWaiters(): Promise<number> {
-  const result = await pool.query<{ count: number }>(`
-    SELECT count(*)::int AS count
-    FROM pg_stat_activity
-    WHERE datname = current_database()
-      AND pid <> pg_backend_pid()
-      AND state = 'active'
-      AND wait_event_type = 'Lock'
-  `);
-  return result.rows[0]?.count ?? 0;
-}
-
-async function waitForLockWaiters(minimum: number): Promise<void> {
-  const deadline = Date.now() + 5_000;
-
-  while (Date.now() < deadline) {
-    if ((await countLockWaiters()) >= minimum) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-
-  assert.fail(`Timed out waiting for ${minimum} blocked database operations`);
-}
-
 test("plan changes and consumption use deterministic database ordering", async (t) => {
   await t.test("consume after a completed USER plan switch sees the new plan", async () => {
     const fixture = await createFixture();
@@ -402,7 +348,7 @@ test("plan changes and consumption use deterministic database ordering", async (
       0,
       100,
     );
-    const gate = await lockAccount(fixture.account.account.id);
+    const gate = await holdAccountLock(fixture.account.account.id);
     const baselineWaiters = await countLockWaiters();
 
     try {
@@ -447,7 +393,7 @@ test("plan changes and consumption use deterministic database ordering", async (
       0,
       100,
     );
-    const gate = await lockAccount(fixture.account.account.id);
+    const gate = await holdAccountLock(fixture.account.account.id);
     const baselineWaiters = await countLockWaiters();
 
     try {
@@ -479,7 +425,7 @@ test("plan changes and consumption use deterministic database ordering", async (
 
   await t.test("a shared custom-plan update serializes before both user decisions", async () => {
     const fixture = await createFixture(2);
-    const gate = await lockAccount(fixture.account.account.id);
+    const gate = await holdAccountLock(fixture.account.account.id);
     const baselineWaiters = await countLockWaiters();
 
     try {
@@ -543,7 +489,7 @@ test("plan changes and consumption use deterministic database ordering", async (
       0,
       100,
     );
-    const gate = await lockAccount(fixture.account.account.id);
+    const gate = await holdAccountLock(fixture.account.account.id);
     const baselineWaiters = await countLockWaiters();
 
     try {

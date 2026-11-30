@@ -13,6 +13,12 @@ import {
   userMonthlyUsage,
   users,
 } from "../src/db/schema.js";
+import type { UsageDecision } from "./helpers/types.js";
+import {
+  countLockWaiters,
+  holdAccountLock,
+  waitForLockWaiters,
+} from "./helpers/concurrency.js";
 
 interface CreatedAccount {
   account: { id: string; plan: { id: string } };
@@ -21,18 +27,6 @@ interface CreatedAccount {
 
 interface CreatedUser {
   user: { id: string; externalUserId: string; plan: { id: string } };
-}
-
-interface UsageDecision {
-  accepted: boolean;
-  requestId: string;
-  units: string;
-  account: { used: string; remaining: string };
-  user: { used: string; remaining: string };
-  rejection?: {
-    scope: "ACCOUNT" | "USER";
-    rule: "MONTHLY_ALLOWANCE" | "MAX_UNITS_PER_REQUEST";
-  };
 }
 
 interface Fixture {
@@ -235,54 +229,6 @@ function consume(
   });
 }
 
-async function lockAccount(accountId: string) {
-  const client = await pool.connect();
-  let open = true;
-
-  await client.query("BEGIN");
-  await client.query("SELECT id FROM accounts WHERE id = $1 FOR UPDATE", [
-    accountId,
-  ]);
-
-  return {
-    async release(): Promise<void> {
-      if (!open) return;
-      await client.query("COMMIT");
-      open = false;
-      client.release();
-    },
-    async cleanup(): Promise<void> {
-      if (!open) return;
-      await client.query("ROLLBACK");
-      open = false;
-      client.release();
-    },
-  };
-}
-
-async function countLockWaiters(): Promise<number> {
-  const result = await pool.query<{ count: number }>(
-    "SELECT count(*)::int AS count " +
-      "FROM pg_stat_activity " +
-      "WHERE datname = current_database() " +
-      "AND pid <> pg_backend_pid() " +
-      "AND state = 'active' " +
-      "AND wait_event_type = 'Lock'",
-  );
-  return result.rows[0]?.count ?? 0;
-}
-
-async function waitForLockWaiters(minimum: number): Promise<void> {
-  const deadline = performance.now() + 5_000;
-
-  while (performance.now() < deadline) {
-    if ((await countLockWaiters()) >= minimum) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-
-  assert.fail("Timed out waiting for " + minimum + " blocked database operations");
-}
-
 async function readAccountUsage(accountId: string, monthStart: string) {
   return db
     .select({
@@ -375,7 +321,7 @@ test("quota concurrency and transaction edge cases", async (t) => {
       const beforeBoundary = Date.parse("2035-01-31T23:59:59.900Z");
       const afterBoundary = Date.parse("2035-02-01T00:00:00.100Z");
       const requestId = "edge_rollover_" + runId;
-      const gate = await lockAccount(fixture.account.account.id);
+      const gate = await holdAccountLock(fixture.account.account.id);
       const baselineWaiters = await countLockWaiters();
       let response:
         | Awaited<ReturnType<typeof consume>>
@@ -449,7 +395,7 @@ test("quota concurrency and transaction edge cases", async (t) => {
         userMaxUnitsPerRequest: 100n,
       });
       const requestId = "edge_conflict_" + runId;
-      const gate = await lockAccount(fixture.account.account.id);
+      const gate = await holdAccountLock(fixture.account.account.id);
       const baselineWaiters = await countLockWaiters();
 
       try {
@@ -522,7 +468,7 @@ test("quota concurrency and transaction edge cases", async (t) => {
         userMonthlyAllowance: 100n,
         userMaxUnitsPerRequest: 10n,
       });
-      const gate = await lockAccount(fixture.account.account.id);
+      const gate = await holdAccountLock(fixture.account.account.id);
       const baselineWaiters = await countLockWaiters();
 
       try {

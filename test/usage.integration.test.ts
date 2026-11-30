@@ -13,6 +13,7 @@ import {
   userMonthlyUsage,
   users,
 } from "../src/db/schema.js";
+import type { UsageDecision } from "./helpers/types.js";
 
 interface CreatedAccount {
   account: { id: string; plan: { id: string } };
@@ -21,18 +22,6 @@ interface CreatedAccount {
 
 interface CreatedUser {
   user: { id: string; externalUserId: string; plan: { id: string } };
-}
-
-interface UsageDecision {
-  accepted: boolean;
-  requestId: string;
-  units: string;
-  account: { used: string; remaining: string };
-  user: { used: string; remaining: string };
-  rejection?: {
-    scope: "ACCOUNT" | "USER";
-    rule: "MONTHLY_ALLOWANCE" | "MAX_UNITS_PER_REQUEST";
-  };
 }
 
 interface Fixture {

@@ -1,6 +1,8 @@
 import { eq, isNull, or } from "drizzle-orm";
 import { db } from "../../db/index.js";
-import { accounts, plans } from "../../db/schema.js";
+import { isUniqueViolation } from "../../db/errors.js";
+import { plans } from "../../db/schema.js";
+import { lockAccount } from "../../db/transaction.js";
 import type { CreatePlanInput, UpdatePlanInput } from "./plan.schema.js";
 
 const DUPLICATE_CUSTOM_PLAN_CONSTRAINT =
@@ -28,26 +30,7 @@ export class PredefinedPlanReadOnlyError extends Error {
 }
 
 function isDuplicateCustomPlanError(error: unknown): boolean {
-  let currentError: unknown = error;
-
-  while (typeof currentError === "object" && currentError !== null) {
-    const databaseError = currentError as {
-      cause?: unknown;
-      code?: unknown;
-      constraint?: unknown;
-    };
-
-    if (
-      databaseError.code === "23505" &&
-      databaseError.constraint === DUPLICATE_CUSTOM_PLAN_CONSTRAINT
-    ) {
-      return true;
-    }
-
-    currentError = databaseError.cause;
-  }
-
-  return false;
+  return isUniqueViolation(error, DUPLICATE_CUSTOM_PLAN_CONSTRAINT);
 }
 
 function serializePlan(plan: {
@@ -138,12 +121,7 @@ export async function updatePlan(
     return await db.transaction(async (tx) => {
       // A custom plan can be shared within one account, so its owner account is
       // the common serialization point for plan updates and all consumption.
-      const [account] = await tx
-        .select({ id: accounts.id })
-        .from(accounts)
-        .where(eq(accounts.id, accountId))
-        .for("update")
-        .limit(1);
+      const account = await lockAccount(tx, accountId);
 
       if (!account) {
         throw new Error("Authenticated account was not found");

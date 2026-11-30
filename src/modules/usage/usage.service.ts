@@ -1,534 +1,144 @@
-import { and, count, desc, eq } from "drizzle-orm";
 import { db } from "../../db/index.js";
+import { lockAccount } from "../../db/transaction.js";
+import { evaluateQuota } from "./quota.policy.js";
+import { currentUtcMonthStart } from "./usage-month.js";
 import {
-  accountMonthlyUsage,
-  accounts,
-  plans,
-  usageRequests,
-  userMonthlyUsage,
-  users,
-} from "../../db/schema.js";
-import type {
-  ConsumeUsageInput,
-  UsageHistoryQuery,
-  UsageMonthQuery,
-} from "./usage.schema.js";
+  IdempotencyConflictError,
+  UsageUserNotFoundError,
+} from "./usage.errors.js";
+import { formatDecision, type DecisionSnapshot } from "./usage.mapper.js";
+import {
+  ensureMonthlyUsageRows,
+  findDecision,
+  findPlanRecord,
+  findUserByExternalId,
+  insertDecision,
+  lockMonthlyUsage,
+  lockUser,
+  setMonthlyUsage,
+  type StoredDecision,
+} from "./usage.repository.js";
+import type { ConsumeUsageInput } from "./usage.schema.js";
 
-type QuotaScope = "ACCOUNT" | "USER";
-type RejectionRule = "MONTHLY_ALLOWANCE" | "MAX_UNITS_PER_REQUEST";
-
-interface DecisionSnapshot {
-  requestId: string;
-  units: bigint;
-  status: "ACCEPTED" | "REJECTED";
-  rejectionScope: QuotaScope | null;
-  rejectionRule: RejectionRule | null;
-  accountUsedAfter: bigint;
-  accountRemainingAfter: bigint;
-  userUsedAfter: bigint;
-  userRemainingAfter: bigint;
-}
-
-export class UsageUserNotFoundError extends Error {
-  constructor() {
-    super("User was not found in this account");
-    this.name = "UsageUserNotFoundError";
-  }
-}
-
-export class IdempotencyConflictError extends Error {
-  constructor() {
-    super("The requestId was already used with different input");
-    this.name = "IdempotencyConflictError";
-  }
-}
-
-function currentUtcMonthStart(): string {
-  const now = new Date();
-  const month = String(now.getUTCMonth() + 1).padStart(2, "0");
-  return `${now.getUTCFullYear()}-${month}-01`;
-}
-
-function resolveMonth(query: UsageMonthQuery): {
-  month: string;
-  monthStart: string;
-} {
-  const month = query.month ?? currentUtcMonthStart().slice(0, 7);
-  return { month, monthStart: `${month}-01` };
-}
-
-function remaining(limit: bigint, used: bigint): bigint {
-  const value = limit - used;
-  return value > 0n ? value : 0n;
-}
-
-function formatDecision(snapshot: DecisionSnapshot) {
-  const result = {
-    accepted: snapshot.status === "ACCEPTED",
-    requestId: snapshot.requestId,
-    units: snapshot.units.toString(),
-    account: {
-      used: snapshot.accountUsedAfter.toString(),
-      remaining: snapshot.accountRemainingAfter.toString(),
-    },
-    user: {
-      used: snapshot.userUsedAfter.toString(),
-      remaining: snapshot.userRemainingAfter.toString(),
-    },
-  };
-
-  if (snapshot.status === "REJECTED") {
-    return {
-      ...result,
-      rejection: {
-        scope: snapshot.rejectionScope,
-        rule: snapshot.rejectionRule,
-      },
-    };
-  }
-
-  return result;
-}
-
-function assertIdempotentInput(
-  existing: { userId: string; units: bigint },
+/**
+ * A retried requestId is only a valid replay if it carries the same input.
+ * Same user and same units returns the stored decision; anything else is a
+ * conflict (HTTP 409) so a client bug cannot silently reuse another request's
+ * result.
+ */
+function replayDecision(
+  existing: StoredDecision,
   userId: string,
   units: bigint,
-): void {
+) {
   if (existing.userId !== userId || existing.units !== units) {
     throw new IdempotencyConflictError();
   }
+  return formatDecision(existing);
 }
 
+/**
+ * Consumes usage atomically against both the account and the user quota.
+ *
+ * Everything below runs in ONE transaction, so the counter updates and the
+ * stored decision commit together or not at all (a failure while persisting
+ * the decision rolls the counters back too). The workflow:
+ *   1. resolve the user and replay a previously stored decision (fast path)
+ *   2. take the row locks in the global order (see db/transaction.ts)
+ *   3. look the decision up again: a concurrent duplicate may have committed
+ *      while we waited for the locks
+ *   4. evaluate the quota with the plans that apply under the locks
+ *   5. increment counters (accepted only) and store the decision snapshot
+ */
 export async function consumeUsage(accountId: string, input: ConsumeUsageInput) {
   const requestedUnits = BigInt(input.units);
+  // Decided once, before the transaction starts: a request that enters just
+  // before a UTC month boundary is accounted to the month it arrived in, even
+  // if it waits on a lock past midnight.
   const monthStart = currentUtcMonthStart();
 
   return db.transaction(async (tx) => {
-    const [user] = await tx
-      .select({ id: users.id })
-      .from(users)
-      .where(
-        and(
-          eq(users.accountId, accountId),
-          eq(users.externalUserId, input.userId),
-        ),
-      )
-      .limit(1);
-
+    const user = await findUserByExternalId(tx, accountId, input.userId);
     if (!user) {
       throw new UsageUserNotFoundError();
     }
 
-    const findExistingDecision = async () => {
-      const [existing] = await tx
-        .select({
-          userId: usageRequests.userId,
-          requestId: usageRequests.requestId,
-          units: usageRequests.units,
-          status: usageRequests.status,
-          rejectionScope: usageRequests.rejectionScope,
-          rejectionRule: usageRequests.rejectionRule,
-          accountUsedAfter: usageRequests.accountUsedAfter,
-          accountRemainingAfter: usageRequests.accountRemainingAfter,
-          userUsedAfter: usageRequests.userUsedAfter,
-          userRemainingAfter: usageRequests.userRemainingAfter,
-        })
-        .from(usageRequests)
-        .where(
-          and(
-            eq(usageRequests.accountId, accountId),
-            eq(usageRequests.requestId, input.requestId),
-          ),
-        )
-        .limit(1);
-
-      return existing;
-    };
-
-    const existingDecision = await findExistingDecision();
+    const existingDecision = await findDecision(tx, accountId, input.requestId);
     if (existingDecision) {
-      assertIdempotentInput(existingDecision, user.id, requestedUnits);
-      return formatDecision(existingDecision);
+      return replayDecision(existingDecision, user.id, requestedUnits);
     }
 
-    // Global quota-mutation lock order:
-    // account -> user -> account monthly usage -> user monthly usage.
-    // Account/user plan switches and custom-plan updates acquire the same
-    // leading locks, so whichever transaction gets the account lock first
-    // defines whether the old or new plan limits apply.
-    const [lockedAccount] = await tx
-      .select({ id: accounts.id, currentPlanId: accounts.currentPlanId })
-      .from(accounts)
-      .where(eq(accounts.id, accountId))
-      .for("update")
-      .limit(1);
-
+    // Lock order: account -> user -> account monthly usage -> user monthly
+    // usage. Plan switches and custom-plan edits take the same leading locks,
+    // so whichever transaction gets the account lock first defines whether
+    // the old or the new plan limits apply.
+    const lockedAccount = await lockAccount(tx, accountId);
     if (!lockedAccount) {
       throw new Error("Authenticated account could not be locked");
     }
 
-    const [lockedUser] = await tx
-      .select({ id: users.id, currentPlanId: users.currentPlanId })
-      .from(users)
-      .where(and(eq(users.id, user.id), eq(users.accountId, accountId)))
-      .for("update")
-      .limit(1);
-
+    const lockedUser = await lockUser(tx, accountId, user.id);
     if (!lockedUser) {
       throw new UsageUserNotFoundError();
     }
 
-    await tx
-      .insert(accountMonthlyUsage)
-      .values({ accountId, monthStart })
-      .onConflictDoNothing();
-    await tx
-      .insert(userMonthlyUsage)
-      .values({ userId: user.id, monthStart })
-      .onConflictDoNothing();
-
-    const [accountUsage] = await tx
-      .select({ usedUnits: accountMonthlyUsage.usedUnits })
-      .from(accountMonthlyUsage)
-      .where(
-        and(
-          eq(accountMonthlyUsage.accountId, accountId),
-          eq(accountMonthlyUsage.monthStart, monthStart),
-        ),
-      )
-      .for("update")
-      .limit(1);
-
-    const [userUsage] = await tx
-      .select({ usedUnits: userMonthlyUsage.usedUnits })
-      .from(userMonthlyUsage)
-      .where(
-        and(
-          eq(userMonthlyUsage.userId, user.id),
-          eq(userMonthlyUsage.monthStart, monthStart),
-        ),
-      )
-      .for("update")
-      .limit(1);
-
-    if (!accountUsage || !userUsage) {
+    await ensureMonthlyUsageRows(tx, accountId, user.id, monthStart);
+    const usage = await lockMonthlyUsage(tx, accountId, user.id, monthStart);
+    if (!usage) {
       throw new Error("Monthly usage rows could not be locked");
     }
 
-    const decisionAfterLock = await findExistingDecision();
+    const decisionAfterLock = await findDecision(tx, accountId, input.requestId);
     if (decisionAfterLock) {
-      assertIdempotentInput(decisionAfterLock, user.id, requestedUnits);
-      return formatDecision(decisionAfterLock);
+      return replayDecision(decisionAfterLock, user.id, requestedUnits);
     }
 
-    const [accountPlan] = await tx
-      .select({
-        id: plans.id,
-        monthlyAllowance: plans.monthlyAllowance,
-        maxUnitsPerRequest: plans.maxUnitsPerRequest,
-      })
-      .from(plans)
-      .where(eq(plans.id, lockedAccount.currentPlanId))
-      .limit(1);
-    const [userPlan] = await tx
-      .select({
-        id: plans.id,
-        monthlyAllowance: plans.monthlyAllowance,
-        maxUnitsPerRequest: plans.maxUnitsPerRequest,
-      })
-      .from(plans)
-      .where(eq(plans.id, lockedUser.currentPlanId))
-      .limit(1);
-
+    const accountPlan = await findPlanRecord(tx, lockedAccount.currentPlanId);
+    const userPlan = await findPlanRecord(tx, lockedUser.currentPlanId);
     if (!accountPlan || !userPlan) {
       throw new Error("Current quota plan could not be loaded");
     }
 
-    let rejectionScope: QuotaScope | null = null;
-    let rejectionRule: RejectionRule | null = null;
+    const evaluation = evaluateQuota({
+      requestedUnits,
+      accountPlan,
+      userPlan,
+      accountUsed: usage.accountUsedUnits,
+      userUsed: usage.userUsedUnits,
+    });
 
-    if (requestedUnits > accountPlan.maxUnitsPerRequest) {
-      rejectionScope = "ACCOUNT";
-      rejectionRule = "MAX_UNITS_PER_REQUEST";
-    } else if (requestedUnits > userPlan.maxUnitsPerRequest) {
-      rejectionScope = "USER";
-      rejectionRule = "MAX_UNITS_PER_REQUEST";
-    } else if (
-      accountUsage.usedUnits + requestedUnits >
-      accountPlan.monthlyAllowance
-    ) {
-      rejectionScope = "ACCOUNT";
-      rejectionRule = "MONTHLY_ALLOWANCE";
-    } else if (
-      userUsage.usedUnits + requestedUnits >
-      userPlan.monthlyAllowance
-    ) {
-      rejectionScope = "USER";
-      rejectionRule = "MONTHLY_ALLOWANCE";
-    }
-
-    const accepted = rejectionScope === null;
-    const accountUsedAfter = accepted
-      ? accountUsage.usedUnits + requestedUnits
-      : accountUsage.usedUnits;
-    const userUsedAfter = accepted
-      ? userUsage.usedUnits + requestedUnits
-      : userUsage.usedUnits;
-    const accountRemainingAfter = remaining(
-      accountPlan.monthlyAllowance,
-      accountUsedAfter,
-    );
-    const userRemainingAfter = remaining(
-      userPlan.monthlyAllowance,
-      userUsedAfter,
-    );
-
-    if (accepted) {
-      const updatedAt = new Date();
-      await tx
-        .update(accountMonthlyUsage)
-        .set({ usedUnits: accountUsedAfter, updatedAt })
-        .where(
-          and(
-            eq(accountMonthlyUsage.accountId, accountId),
-            eq(accountMonthlyUsage.monthStart, monthStart),
-          ),
-        );
-      await tx
-        .update(userMonthlyUsage)
-        .set({ usedUnits: userUsedAfter, updatedAt })
-        .where(
-          and(
-            eq(userMonthlyUsage.userId, user.id),
-            eq(userMonthlyUsage.monthStart, monthStart),
-          ),
-        );
+    // A rejected request must not change any counter, but it is still stored.
+    if (evaluation.rejection === null) {
+      await setMonthlyUsage(tx, {
+        accountId,
+        userId: user.id,
+        monthStart,
+        accountUsedAfter: evaluation.accountUsedAfter,
+        userUsedAfter: evaluation.userUsedAfter,
+      });
     }
 
     const snapshot: DecisionSnapshot = {
       requestId: input.requestId,
       units: requestedUnits,
-      status: accepted ? "ACCEPTED" : "REJECTED",
-      rejectionScope,
-      rejectionRule,
-      accountUsedAfter,
-      accountRemainingAfter,
-      userUsedAfter,
-      userRemainingAfter,
+      status: evaluation.rejection === null ? "ACCEPTED" : "REJECTED",
+      rejectionScope: evaluation.rejection?.scope ?? null,
+      rejectionRule: evaluation.rejection?.rule ?? null,
+      accountUsedAfter: evaluation.accountUsedAfter,
+      accountRemainingAfter: evaluation.accountRemainingAfter,
+      userUsedAfter: evaluation.userUsedAfter,
+      userRemainingAfter: evaluation.userRemainingAfter,
     };
 
-    await tx.insert(usageRequests).values({
+    await insertDecision(tx, {
       accountId,
       userId: user.id,
-      requestId: input.requestId,
-      units: requestedUnits,
-      status: snapshot.status,
-      rejectionScope,
-      rejectionRule,
       monthStart,
-      accountPlanId: accountPlan.id,
-      userPlanId: userPlan.id,
-      accountMonthlyLimit: accountPlan.monthlyAllowance,
-      accountRequestLimit: accountPlan.maxUnitsPerRequest,
-      userMonthlyLimit: userPlan.monthlyAllowance,
-      userRequestLimit: userPlan.maxUnitsPerRequest,
-      accountUsedAfter,
-      accountRemainingAfter,
-      userUsedAfter,
-      userRemainingAfter,
+      snapshot,
+      accountPlan,
+      userPlan,
     });
 
     return formatDecision(snapshot);
   });
-}
-
-export async function getAccountUsage(
-  accountId: string,
-  query: UsageMonthQuery,
-) {
-  const { month, monthStart } = resolveMonth(query);
-  const [account] = await db
-    .select({
-      id: accounts.id,
-      planId: plans.id,
-      planName: plans.name,
-      planScope: plans.scope,
-      monthlyAllowance: plans.monthlyAllowance,
-      maxUnitsPerRequest: plans.maxUnitsPerRequest,
-    })
-    .from(accounts)
-    .innerJoin(plans, eq(accounts.currentPlanId, plans.id))
-    .where(eq(accounts.id, accountId))
-    .limit(1);
-
-  if (!account) {
-    throw new Error("Authenticated account or current plan was not found");
-  }
-
-  const [usage] = await db
-    .select({ usedUnits: accountMonthlyUsage.usedUnits })
-    .from(accountMonthlyUsage)
-    .where(
-      and(
-        eq(accountMonthlyUsage.accountId, accountId),
-        eq(accountMonthlyUsage.monthStart, monthStart),
-      ),
-    )
-    .limit(1);
-  const used = usage?.usedUnits ?? 0n;
-
-  return {
-    accountId: account.id,
-    month,
-    used: used.toString(),
-    monthlyLimit: account.monthlyAllowance.toString(),
-    remaining: remaining(account.monthlyAllowance, used).toString(),
-    currentPlan: {
-      id: account.planId,
-      name: account.planName,
-      scope: account.planScope,
-      monthlyAllowance: account.monthlyAllowance.toString(),
-      maxUnitsPerRequest: account.maxUnitsPerRequest.toString(),
-    },
-  };
-}
-
-export async function getUserUsage(
-  accountId: string,
-  externalUserId: string,
-  query: UsageMonthQuery,
-) {
-  const { month, monthStart } = resolveMonth(query);
-  const [user] = await db
-    .select({
-      id: users.id,
-      externalUserId: users.externalUserId,
-      planId: plans.id,
-      planName: plans.name,
-      planScope: plans.scope,
-      monthlyAllowance: plans.monthlyAllowance,
-      maxUnitsPerRequest: plans.maxUnitsPerRequest,
-    })
-    .from(users)
-    .innerJoin(plans, eq(users.currentPlanId, plans.id))
-    .where(
-      and(
-        eq(users.accountId, accountId),
-        eq(users.externalUserId, externalUserId),
-      ),
-    )
-    .limit(1);
-
-  if (!user) {
-    throw new UsageUserNotFoundError();
-  }
-
-  const [usage] = await db
-    .select({ usedUnits: userMonthlyUsage.usedUnits })
-    .from(userMonthlyUsage)
-    .where(
-      and(
-        eq(userMonthlyUsage.userId, user.id),
-        eq(userMonthlyUsage.monthStart, monthStart),
-      ),
-    )
-    .limit(1);
-  const used = usage?.usedUnits ?? 0n;
-
-  return {
-    externalUserId: user.externalUserId,
-    month,
-    used: used.toString(),
-    monthlyLimit: user.monthlyAllowance.toString(),
-    remaining: remaining(user.monthlyAllowance, used).toString(),
-    currentPlan: {
-      id: user.planId,
-      name: user.planName,
-      scope: user.planScope,
-      monthlyAllowance: user.monthlyAllowance.toString(),
-      maxUnitsPerRequest: user.maxUnitsPerRequest.toString(),
-    },
-  };
-}
-
-export async function getUsageHistory(
-  accountId: string,
-  query: UsageHistoryQuery,
-) {
-  const conditions = [eq(usageRequests.accountId, accountId)];
-
-  if (query.externalUserId !== undefined) {
-    conditions.push(eq(users.externalUserId, query.externalUserId));
-  }
-  if (query.status !== undefined) {
-    conditions.push(eq(usageRequests.status, query.status));
-  }
-  if (query.month !== undefined) {
-    conditions.push(eq(usageRequests.monthStart, `${query.month}-01`));
-  }
-
-  const where = and(...conditions);
-  const [totalRow] = await db
-    .select({ total: count() })
-    .from(usageRequests)
-    .innerJoin(
-      users,
-      and(
-        eq(usageRequests.userId, users.id),
-        eq(usageRequests.accountId, users.accountId),
-      ),
-    )
-    .where(where);
-  const rows = await db
-    .select({
-      requestId: usageRequests.requestId,
-      externalUserId: users.externalUserId,
-      units: usageRequests.units,
-      status: usageRequests.status,
-      rejectionScope: usageRequests.rejectionScope,
-      rejectionRule: usageRequests.rejectionRule,
-      createdAt: usageRequests.createdAt,
-      accountUsedAfter: usageRequests.accountUsedAfter,
-      accountRemainingAfter: usageRequests.accountRemainingAfter,
-      userUsedAfter: usageRequests.userUsedAfter,
-      userRemainingAfter: usageRequests.userRemainingAfter,
-    })
-    .from(usageRequests)
-    .innerJoin(
-      users,
-      and(
-        eq(usageRequests.userId, users.id),
-        eq(usageRequests.accountId, users.accountId),
-      ),
-    )
-    .where(where)
-    .orderBy(desc(usageRequests.createdAt), desc(usageRequests.id))
-    .limit(query.limit)
-    .offset((query.page - 1) * query.limit);
-
-  return {
-    items: rows.map((row) => ({
-      requestId: row.requestId,
-      externalUserId: row.externalUserId,
-      units: row.units.toString(),
-      status: row.status,
-      rejection:
-        row.status === "REJECTED"
-          ? { scope: row.rejectionScope, rule: row.rejectionRule }
-          : null,
-      createdAt: row.createdAt.toISOString(),
-      account: {
-        usedAfter: row.accountUsedAfter.toString(),
-        remainingAfter: row.accountRemainingAfter.toString(),
-      },
-      user: {
-        usedAfter: row.userUsedAfter.toString(),
-        remainingAfter: row.userRemainingAfter.toString(),
-      },
-    })),
-    page: query.page,
-    limit: query.limit,
-    total: totalRow?.total ?? 0,
-  };
 }

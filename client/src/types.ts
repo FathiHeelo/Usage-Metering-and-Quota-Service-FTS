@@ -94,3 +94,5 @@ export interface ConsumeInput {
   units: number;
   requestId: string;
 }
+
+export type Page = "dashboard" | "users" | "plans" | "playground" | "history";

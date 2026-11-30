@@ -66,6 +66,9 @@ jobs:
       - name: Build backend and frontend
         run: npm run build
 
+      - name: Unit-test pure business logic (no database)
+        run: npm run test:unit
+
       - name: Test account creation and authentication
         run: |
           npm run test:accounts

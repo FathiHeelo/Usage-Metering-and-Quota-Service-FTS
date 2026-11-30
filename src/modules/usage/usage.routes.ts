@@ -7,13 +7,15 @@ import {
   userUsageParamsSchema,
 } from "./usage.schema.js";
 import {
-  consumeUsage,
   getAccountUsage,
   getUsageHistory,
   getUserUsage,
+} from "./usage-query.service.js";
+import {
   IdempotencyConflictError,
   UsageUserNotFoundError,
-} from "./usage.service.js";
+} from "./usage.errors.js";
+import { consumeUsage } from "./usage.service.js";
 
 export const usageRoutes: FastifyPluginAsync = async (app) => {
   app.post(
